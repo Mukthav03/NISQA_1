@@ -15,8 +15,8 @@ import yaml
 import torch
 import torch.nn as nn
 from torch import optim
-from torch.utils.data import DataLoader
 from . import NISQA_lib as NL
+from torch.utils.data import DataLoader
         
 class nisqaModel(object):
     '''
@@ -82,7 +82,7 @@ class nisqaModel(object):
 
     def _train_mos(self):
         '''
-        Trains speech quality model.
+        Trains speech quality model - FINAL LAYER ONLY approach.
         '''
         # Initialize  -------------------------------------------------------------
         if self.args['tr_parallel']:
@@ -92,12 +92,59 @@ class nisqaModel(object):
         # Runname and savepath  ---------------------------------------------------
         self.runname = self._makeRunnameAndWriteYAML()
 
-        # Optimizer  -------------------------------------------------------------
-        opt = optim.Adam(self.model.parameters(), lr=self.args['tr_lr'])        
+        # 🎯 TRAINING MODE SETUP -----------------------------------------
+        training_mode = self.args.get('training_mode', 'full_model')  # Default to full model training
+        
+        if training_mode == 'final_layer_only':
+            print("🎯 FINAL LAYER ONLY TRAINING ACTIVATED")
+            print("=" * 60)
+            
+            # Count total parameters before freezing
+            total_params = sum(p.numel() for p in self.model.parameters())
+            print(f"Total model parameters: {total_params:,}")
+            
+            # FREEZE ALL LAYERS EXCEPT FINAL POOLING LAYER (PoolAttFF)
+            frozen_params = 0
+            trainable_params = 0
+            
+            for name, param in self.model.named_parameters():
+                # Only train the final PoolAttFF layer (pool.model.*)
+                if 'pool.model.' in name:
+                    # Keep final pooling layer trainable
+                    param.requires_grad = True
+                    trainable_params += param.numel()
+                    print(f"✅ TRAINING: {name} ({param.numel():,} params)")
+                else:
+                    # Freeze everything else (cnn, time_dependency, etc.)
+                    param.requires_grad = False
+                    frozen_params += param.numel()
+                    print(f"🧊 FROZEN: {name}")
+            
+            print("=" * 60)
+            print(f"📊 Frozen parameters: {frozen_params:,} ({frozen_params/total_params*100:.1f}%)")
+            print(f"🎯 Trainable parameters: {trainable_params:,} ({trainable_params/total_params*100:.1f}%)")
+            print(f"📈 Parameter reduction: {(frozen_params/total_params)*100:.1f}%")
+            print(f"📊 Data-to-Parameter ratio: 20 samples : {trainable_params:,} params")
+            print("=" * 60)
+        else:
+            print("🎯 FULL MODEL TRAINING ACTIVATED")
+            print("=" * 60)
+            print("All model parameters will be trained")
+            print("=" * 60)
+
+        # Setup optimizer
+        if training_mode == 'final_layer_only':
+            # Use ONLY trainable parameters for final layer training
+            trainable_param_list = [param for param in self.model.parameters() if param.requires_grad]
+        else:
+            # Use ALL parameters for full model training
+            trainable_param_list = self.model.parameters()
+        
+        opt = optim.Adam(trainable_param_list, lr=self.args['tr_lr'])
+        
         scheduler = optim.lr_scheduler.ReduceLROnPlateau(
                 opt,
                 'min',
-                verbose=True,
                 threshold=0.003,
                 patience=self.args['tr_lr_patience'])
         earlyStp = NL.earlyStopper(self.args['tr_early_stop'])      
@@ -111,6 +158,8 @@ class nisqaModel(object):
             )
 
         # Dataloader    -----------------------------------------------------------
+        from torch.utils.data import DataLoader
+        
         dl_train = DataLoader(
             self.ds_train,
             batch_size=self.args['tr_bs'],
@@ -120,7 +169,10 @@ class nisqaModel(object):
             num_workers=self.args['tr_num_workers'])
         
         # Start training loop   ---------------------------------------------------
-        print('--> start training')
+        if training_mode == 'final_layer_only':
+            print('--> start training (FINAL LAYER ONLY)')
+        else:
+            print('--> start training (FULL MODEL)')
         for epoch in range(self.args['tr_epochs']):
 
             tic_epoch = time.time()
@@ -233,7 +285,7 @@ class nisqaModel(object):
      
     def _train_dim(self):
         '''
-        Trains multidimensional speech quality model.
+        Trains multidimensional speech quality model with FROZEN BACKBONE.
         '''
         # Initialize  -------------------------------------------------------------
         if self.args['tr_parallel']:
@@ -243,12 +295,63 @@ class nisqaModel(object):
         # Runname and savepath  ---------------------------------------------------
         self.runname = self._makeRunnameAndWriteYAML()
 
-        # Optimizer  -------------------------------------------------------------
-        opt = optim.Adam(self.model.parameters(), lr=self.args['tr_lr'])        
+        # 🧊 FROZEN BACKBONE OPTIMIZER SETUP ------------------------------------
+        print("🧊 FROZEN BACKBONE TRAINING ACTIVATED (DIM)")
+        print("=" * 50)
+        
+        # Count original parameters
+        total_params = sum(p.numel() for p in self.model.parameters())
+        print(f"Total model parameters: {total_params:,}")
+        
+        # FREEZE CNN backbone (spectral feature extraction)
+        frozen_params = 0
+        if hasattr(self.model, 'cnn'):
+            for param in self.model.cnn.parameters():
+                param.requires_grad = False
+                frozen_params += param.numel()
+            print("🧊 Frozen: CNN layers (spectral features)")
+        
+        # FREEZE Time Dependency layers (sequence modeling)  
+        if hasattr(self.model, 'td'):
+            for param in self.model.td.parameters():
+                param.requires_grad = False
+                frozen_params += param.numel()
+            print("🧊 Frozen: Time Dependency layers")
+            
+        if hasattr(self.model, 'td_2'):
+            for param in self.model.td_2.parameters():
+                param.requires_grad = False
+                frozen_params += param.numel()
+            print("🧊 Frozen: Secondary Time Dependency layers")
+        
+        # TRAIN ONLY: Final pooling/classification layers
+        trainable_params = []
+        trainable_param_count = 0
+        if hasattr(self.model, 'pool'):
+            for param in self.model.pool.parameters():
+                if param.requires_grad:
+                    trainable_params.append(param)
+                    trainable_param_count += param.numel()
+            print("✅ Training: Pooling/Classification layers")
+        
+        # Add any remaining trainable parameters
+        for name, param in self.model.named_parameters():
+            if param.requires_grad and param not in trainable_params:
+                trainable_params.append(param)
+                trainable_param_count += param.numel()
+        
+        print(f"📊 Frozen parameters: {frozen_params:,} ({frozen_params/total_params*100:.1f}%)")
+        print(f"🎯 Trainable parameters: {trainable_param_count:,} ({trainable_param_count/total_params*100:.1f}%)")
+        print(f"📈 Parameter reduction: {(1-trainable_param_count/total_params)*100:.1f}%")
+        print("=" * 50)
+        
+        # Setup optimizer with ONLY trainable parameters        
+        opt = optim.Adam(trainable_params, lr=self.args['tr_lr'])
+        # ... rest of _train_dim continues the same ...
+        
         scheduler = optim.lr_scheduler.ReduceLROnPlateau(
                 opt,
                 'min',
-                verbose=True,
                 threshold=0.003,
                 patience=self.args['tr_lr_patience'])
         earlyStp = NL.earlyStopper_dim(self.args['tr_early_stop'])      
@@ -293,6 +396,8 @@ class nisqaModel(object):
             do_print=(self.args['tr_verbose']>0),
             )
    
+        # ... rest of the method continues unchanged from line 294 onwards ...
+        
         # Dataloader    -----------------------------------------------------------
         dl_train = DataLoader(
             self.ds_train,
@@ -370,6 +475,7 @@ class nisqaModel(object):
             biasLoss_4.update_bias(y_train[:,3].reshape(-1,1), y_train_hat[:,3].reshape(-1,1))
             biasLoss_5.update_bias(y_train[:,4].reshape(-1,1), y_train_hat[:,4].reshape(-1,1))  
                 
+            # ... rest continues unchanged until the end of the method ...
             # Evaluate   -----------------------------------------------------------
             self.ds_train.df['mos_pred'] = y_train_hat[:,0].reshape(-1,1)
             self.ds_train.df['noi_pred'] = y_train_hat[:,1].reshape(-1,1)
@@ -814,7 +920,7 @@ class nisqaModel(object):
         '''            
         csv_file_path = os.path.join(self.args['data_dir'], self.args['csv_file'])
         dfile = pd.read_csv(csv_file_path)
-        if 'csv_con' in self.args:
+        if 'csv_con' in self.args and self.args['csv_con'] is not None:
             csv_con_file_path = os.path.join(self.args['data_dir'], self.args['csv_con'])
             dcon = pd.read_csv(csv_con_file_path)        
         else:
@@ -843,7 +949,7 @@ class nisqaModel(object):
             ms_channel = self.args['ms_channel'],
             double_ended = self.args['double_ended'],
             dim = self.args['dim'],
-            filename_column_ref = self.args['csv_ref'],
+            filename_column_ref = self.args['csv_ref'] if self.args.get('csv_ref') is not None else None,
         )
 
         
@@ -935,7 +1041,7 @@ class nisqaModel(object):
                 model_path = os.path.join(self.args['pretrained_model'])
             else:
                 model_path = os.path.join(os.getcwd(), self.args['pretrained_model'])
-            checkpoint = torch.load(model_path, map_location=self.dev)
+            checkpoint = torch.load(model_path, map_location=self.dev, weights_only=False)
             
             # update checkpoint arguments with new arguments
             checkpoint['args'].update(self.args)

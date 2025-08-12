@@ -16,6 +16,7 @@ parser.add_argument('--csv_deg', type=str, help='column in csv with files name/p
 parser.add_argument('--num_workers', type=int, default=0, help='number of workers for pytorchs dataloader')
 parser.add_argument('--bs', type=int, default=1, help='batch size for predicting')
 parser.add_argument('--ms_channel', type=int, help='audio channel in case of stereo file')
+parser.add_argument('--ms_max_segments', type=int, default=10000, help='maximum number of segments (default: 10000)')
 
 args = parser.parse_args()
 args = vars(args)
@@ -40,7 +41,7 @@ args['tr_num_workers'] = args['num_workers']
     
 if __name__ == "__main__":
     nisqa = nisqaModel(args)
-    nisqa.predict()
+    nisqa.predict() 
 
 
 
